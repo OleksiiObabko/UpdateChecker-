@@ -1,14 +1,18 @@
-# Telegram & Slack Monitoring System
+# Update Checker
 
-Система автоматичного моніторингу транзакцій, яка відслідковує наявність відповідей на звернення у Telegram, Slack і сторонній гугл таблиці. Програма здійснює лайв-відстеження повідомлень та періодичне сканування історії для пошуку пропущених апдейтів.
+Програма, що автоматично зв'язує робочу Google-таблицю запитів із чатами платіжних систем (ПС) у Telegram і Slack. Вона виконує три задачі:
 
-## Вимоги (Prerequisites)
+- **Автоподача.** Для запитів зі статусом `send to ps` знаходить квитанцію мерчанта і відправляє її разом з ID транзакції в чат ПС.
+- **Live-моніторинг.** Миттєво реагує на нові повідомлення й реакції в Telegram і Slack та змінює статус запиту в таблиці.
+- **Бекфіл.** Періодично скanує історію чатів, щоб підхопити пропущені апдейти.
 
-* **Node.js** (версія 18.x або 20.x LTS)
+## Вимоги
+
+* **Node.js 18+** (у коді використовується `Array.prototype.findLast`)
 * **npm**
 * Ключ сервісного акаунта Google (`credentials.json`)
-* Токени для Slack Bot (Bot Token та App Token)
-* Telegram API ID та Hash
+* Slack App (Socket Mode): Bot Token, App Token, User Token
+* **Три** Telegram-акаунти з `API_ID`, `API_HASH` і рядком сесії
 
 ## Встановлення
 
@@ -18,31 +22,62 @@ npm install dotenv prompts google-spreadsheet google-auth-library @slack/bolt te
 
 ## Конфігурація
 
-### 1. Google Sheets Credentials
-Помісти файл `credentials.json` у кореневу папку проєкту. Надай email-у сервісного акаунта "client_email" доступ до редагування твоїх таблиць (основної та сторонньої).
+### 1. Google Sheets
+1. Увімкни Google Sheets API у Google Cloud і створи сервісний акаунт.
+2. Збережи його ключ як `credentials.json` у корені проєкту.
+3. Додай `client_email` сервісного акаунта до таблиці як **редактора**.
+
+Службові аркуші:
+- `ПС-чати` створюється програмою автоматично. Колонки: назва ПС, ID чату, незнайдені чати.
+- `Мерчант-чати` треба створити **вручну** з колонками `Назва чату` та `ID чату`. Без нього автоподача не працює.
 
 ### 2. Змінні оточення (.env)
-Створи файл `.env` у кореневій папці та заповни його необхідними даними:
 
 ```env
 SHEET_ID=ідентифікатор_таблиці
 
-API_ID_1=api_id_1
-API_HASH_1=api_hash_1
-SESSION_1=перша_сесія
+API_ID_1=
+API_HASH_1=
+SESSION_1=
 
-API_ID_2=api_id_2
-API_HASH_2=api_hash_2
-SESSION_2=друга_сесія
+API_ID_2=
+API_HASH_2=
+SESSION_2=
 
-SLACK_BOT_TOKEN=xoxb-токен-бота
-SLACK_APP_TOKEN=xapp-токен-застосунку
-OUR_SLACK_USER_ID=ідентифікатор_акаунту_в_slack
+API_ID_3=
+API_HASH_3=
+SESSION_3=
 
-SLACK_PS="name_ps_in_slack"
+SLACK_BOT_TOKEN=xoxb-...
+SLACK_APP_TOKEN=xapp-...
+SLACK_USER_TOKEN=xoxp-...
+OUR_SLACK_USER_ID=U0123456789
 
-EXTERNAL_PS_NAMES=назви_пс_як_у_твоїй_таблиці
+# Назви ПС у Slack (через кому, якщо їх кілька)
+SLACK_PS=triplec
+SLACK_TICKET_PS=ivy
+
+# Опційно: глибина Telegram-бекфілу в днях (за замовчуванням 60)
+TELEGRAM_BACKFILL_DAYS=60
 ```
-## Запуск програми
+
+### 3. Генерація Telegram-сесії
+
+```bash
+node generate-session.js
 ```
+
+Обери акаунт (1–3), введи телефон, код із Telegram і 2FA-пароль (якщо є). Отриманий рядок встав у `.env` як `SESSION_n`.
+
+### 4. Slack
+- Увімкни Socket Mode.
+- Підпиши застосунок на події повідомлень і реакцій та додай бота в канали ПС.
+- `SLACK_USER_TOKEN` потрібен для пошуку повідомлень у бекфілі (`search:read`).
+
+## Запуск
+
+```bash
 node index.js
+```
+
+Далі вибери аркуш для моніторингу або «Усі аркуші».

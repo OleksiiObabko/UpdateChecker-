@@ -255,7 +255,9 @@ function extractPotentialIds(text) {
 function isIgnoredAutoReply(text) {
 	if (!text) return false;
 	const lower = text.toLowerCase();
-	return lower.includes('ticket has been created') ||
+	return lower.includes('/createticket') ||
+		lower.includes('request logged') ||
+		lower.includes('hi, team! in work. we\'ll update you asap.') ||
 		lower.includes('your ticket created successfully');
 }
 

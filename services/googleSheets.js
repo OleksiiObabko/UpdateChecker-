@@ -8,11 +8,107 @@ const SHEET_ID = process.env.SHEET_ID;
 const rowsCache = new Map();
 const CACHE_TTL_MS = 60000;
 
+// Скільки останніх рядків (рахуючи від нижньої непорожньої) читаємо з кожного аркуша
+const parsedRowsLimit = Number(process.env.SHEET_ROWS_LIMIT);
+const RECENT_ROWS_LIMIT = Number.isFinite(parsedRowsLimit) && parsedRowsLimit > 0 ? Math.floor(parsedRowsLimit) : 100;
+
+const ACTIVE_STATUSES = new Set(['', 'in progress', 'update', 'send to ps']);
+const ACTIVE_EXPECT_FROM = new Set(['', 'пс']);
+
+function norm(v) {
+	return v === null || v === undefined ? '' : v.toString().trim().toLowerCase();
+}
+
+function isRowActive(row) {
+	return ACTIVE_STATUSES.has(norm(row.get('Статус'))) &&
+		ACTIVE_EXPECT_FROM.has(norm(row.get('Від кого очікуємо відповідь')));
+}
+
+function findActiveRowById(sheet, rows, transactionId) {
+	const targetId = transactionId.toString().trim();
+	return rows.findLast(r => {
+		const bankId = r.get('status.bankTransactionId');
+		const ourId = r.get(sheet.headerValues[3]);
+		const cpay = r.get('Cpay');
+
+		const matches = (bankId && bankId.toString().trim() === targetId) ||
+			(ourId && ourId.toString().trim() === targetId) ||
+			(cpay && cpay.toString().trim() === targetId);
+
+		return matches && isRowActive(r);
+	});
+}
+
+async function withRetry(fn, label, attempts = 4) {
+	for (let i = 1; i <= attempts; i++) {
+		try {
+			return await fn();
+		} catch (error) {
+			if (i === attempts) throw error;
+			const isRateLimit = error.response && error.response.status === 429;
+			const delay = isRateLimit ? 5000 * i : 2000 * i;
+			console.error(`[Sheets] ${label}: спроба ${i}/${attempts} не вдалась (${error.message}). Повтор через ${delay / 1000}с...`);
+			await new Promise(resolve => setTimeout(resolve, delay));
+		}
+	}
+}
+
+function colLetter(index) {
+	let n = index + 1;
+	let s = '';
+	while (n > 0) {
+		const r = (n - 1) % 26;
+		s = String.fromCharCode(65 + r) + s;
+		n = Math.floor((n - 1) / 26);
+	}
+	return s;
+}
+
+// Рахує, скільки рядків даних (після заголовка) доходить до нижньої непорожньої клітинки
+// у ключових колонках (ID транзакцій / мерчанта). Читаються лише вузькі колонки.
+async function countDataRows(sheet) {
+	const headerRow = sheet.headerRowIndex || 1;
+	const keyHeaders = ['status.bankTransactionId', 'Cpay', 'ID мерчанта'];
+
+	const columnIndexes = new Set([3]); // колонка "наш ID" (headerValues[3])
+	for (const name of keyHeaders) {
+		const idx = sheet.headerValues.indexOf(name);
+		if (idx !== -1) columnIndexes.add(idx);
+	}
+
+	const results = await Promise.all([...columnIndexes].map(idx => {
+		const letter = colLetter(idx);
+		return sheet.getCellsInRange(`${letter}${headerRow + 1}:${letter}`);
+	}));
+
+	let maxRows = 0;
+	for (const values of results) {
+		if (!Array.isArray(values)) continue;
+		let last = values.length;
+		while (last > 0) {
+			const cell = values[last - 1] && values[last - 1][0];
+			if (cell !== undefined && cell !== null && cell.toString().trim() !== '') break;
+			last--;
+		}
+		if (last > maxRows) maxRows = last;
+	}
+	return maxRows;
+}
+
+async function fetchRecentRows(sheet) {
+	const total = await countDataRows(sheet);
+	if (total === 0) return [];
+
+	const limit = Math.min(RECENT_ROWS_LIMIT, total);
+	const offset = total - limit;
+	return sheet.getRows({ offset, limit });
+}
+
 async function getSheetRowsCached(sheet) {
 	try {
 		sheet.headerValues;
 	} catch {
-		await sheet.loadHeaderRow();
+		await withRetry(() => sheet.loadHeaderRow(), `заголовки "${sheet.title}"`);
 	}
 
 	const now = Date.now();
@@ -22,23 +118,7 @@ async function getSheetRowsCached(sheet) {
 		return cached.promise;
 	}
 
-	const promise = (async () => {
-		let retries = 3;
-		while (retries > 0) {
-			try {
-				return await sheet.getRows();
-			} catch (error) {
-				retries--;
-				if (error.response && error.response.status === 429) {
-					if (retries === 0) throw error;
-					await new Promise(resolve => setTimeout(resolve, 5000));
-				} else {
-					if (retries === 0) throw error;
-					await new Promise(resolve => setTimeout(resolve, 2000));
-				}
-			}
-		}
-	})();
+	const promise = withRetry(() => fetchRecentRows(sheet), `рядки "${sheet.title}"`);
 
 	promise.catch(() => {
 		const current = rowsCache.get(sheet.sheetId);
@@ -61,7 +141,7 @@ function createServiceAccountAuth() {
 
 async function initGoogleSheets() {
 	const doc = new GoogleSpreadsheet(SHEET_ID, createServiceAccountAuth());
-	await doc.loadInfo();
+	await withRetry(() => doc.loadInfo(), 'loadInfo');
 	return doc;
 }
 
@@ -100,8 +180,8 @@ async function fetchActiveTransactions(doc, targetSheets) {
 			const cpayId = cpayRaw ? cpayRaw.toString().trim() : '';
 			const ourId = ourIdRaw ? ourIdRaw.toString().trim() : '';
 
-			const isStatusValid = status === '' || status === 'in progress' || status === 'update' || status === 'send to ps';
-			const isExpectFromValid = expectFrom === '' || expectFrom === 'пс';
+			const isStatusValid = ACTIVE_STATUSES.has(status);
+			const isExpectFromValid = ACTIVE_EXPECT_FROM.has(expectFrom);
 
 			if (isExpectFromValid && isStatusValid) {
 				const isSlackPs = allSlackPs.includes(psName);
@@ -144,17 +224,7 @@ async function updateTransactionStatus(doc, sheetName, transactionId, newStatus)
 
 	const rows = await getSheetRowsCached(sheet);
 
-	const row = rows.findLast(r => {
-		const bankId = r.get('status.bankTransactionId');
-		const ourId = r.get(sheet.headerValues[3]);
-		const cpay = r.get('Cpay');
-		const targetId = transactionId.toString().trim();
-
-		return (bankId && bankId.toString().trim() === targetId) ||
-			(ourId && ourId.toString().trim() === targetId) ||
-			(cpay && cpay.toString().trim() === targetId);
-	});
-
+	const row = findActiveRowById(sheet, rows, transactionId);
 	if (!row) return false;
 
 	const colIndex = sheet.headerValues.indexOf('Статус');
@@ -167,6 +237,9 @@ async function updateTransactionStatus(doc, sheetName, transactionId, newStatus)
 		});
 
 		const statusCell = sheet.getCell(rowIndex, colIndex);
+
+		if (!ACTIVE_STATUSES.has(norm(statusCell.value))) return false;
+
 		statusCell.value = newStatus;
 
 		await sheet.saveUpdatedCells();
@@ -187,15 +260,7 @@ async function findTransactionAnySheet(doc, targetSheets, transactionId) {
 		if (!sheet) continue;
 
 		const rows = await getSheetRowsCached(sheet);
-		const row = rows.findLast(r => {
-			const bankId = r.get('status.bankTransactionId');
-			const ourId = r.get(sheet.headerValues[3]);
-			const cpay = r.get('Cpay');
-
-			return (bankId && bankId.toString().trim() === targetId) ||
-				(ourId && ourId.toString().trim() === targetId) ||
-				(cpay && cpay.toString().trim() === targetId);
-		});
+		const row = findActiveRowById(sheet, rows, targetId);
 
 		if (row) return { sheetName: sheetName.trim(), row };
 	}

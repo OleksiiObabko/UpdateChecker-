@@ -4,13 +4,14 @@ const state = require('./services/state');
 const { updateCacheShared } = require('./services/cache');
 const { initGoogleSheets } = require('./services/googleSheets');
 const { initTelegramClients } = require('./services/telegram');
-const { setupTelegram, runTelegramBackfill } = require('./services/telegramHandler');
-const { createSlackApp, runSlackBackfill } = require('./services/slack');
+const { prepareTelegramForSubmission } = require('./services/telegramHandler');
 const { runMerchantSubmissionCycle } = require('./services/merchantSubmission');
 
+const CACHE_INTERVAL_SEC = 300;
+
 let targetSheets = [];
-let cacheCountdown = 300;
-let backfillCountdown = 630;
+let cacheCountdown = CACHE_INTERVAL_SEC;
+let cycleRunning = false;
 
 const originalLog = console.log;
 console.log = function (...args) {
@@ -24,13 +25,14 @@ console.error = function (...args) {
 	originalError.apply(console, args);
 };
 
-const ALL_SHEETS = ['Кити', 'Омнік', 'Лелеки', 'Фікси', 'Дракони', 'Корівки', 'Вулик'];
+// const ALL_SHEETS = ['Кити', 'Омнік', 'Лелеки', 'Фікси', 'Дракони', 'Корівки', 'Вулик'];
+const ALL_SHEETS = ['Лелеки', 'Кити'];
 
 async function promptSheetSelection() {
 	const response = await prompts({
 		type: 'select',
 		name: 'sheet',
-		message: 'Оберіть аркуш для моніторингу:',
+		message: 'Оберіть аркуш для автоподачі:',
 		choices: [
 			{ title: 'Усі аркуші', value: 'ALL' },
 			{ title: 'Кити', value: 'Кити' },
@@ -48,10 +50,22 @@ async function promptSheetSelection() {
 
 	if (!response.sheet) process.exit(0);
 
-	if (response.sheet === 'ALL') {
-		targetSheets = ALL_SHEETS;
-	} else {
-		targetSheets = [response.sheet];
+	targetSheets = response.sheet === 'ALL' ? ALL_SHEETS : [response.sheet];
+}
+
+async function runSubmission(mainDoc, tgClients) {
+	if (cycleRunning) return; // не запускаємо новий цикл, поки попередній ще йде
+	cycleRunning = true;
+	try {
+		await updateCacheShared(mainDoc, targetSheets);
+		if (state.activeTransactions.length > 0) {
+			await prepareTelegramForSubmission(mainDoc, tgClients);
+			await runMerchantSubmissionCycle(mainDoc, tgClients);
+		}
+	} catch (error) {
+		console.error('Помилка оновлення кешу або автоподачі:', error.message);
+	} finally {
+		cycleRunning = false;
 	}
 }
 
@@ -62,78 +76,34 @@ async function main() {
 
 	const mainDoc = await initGoogleSheets();
 
-	await updateCacheShared(mainDoc, targetSheets);
-
 	const sheetsLogName = targetSheets.length > 1 ? 'Усі аркуші' : targetSheets[0];
-	console.log(`\nЗапуск моніторингу для: ${sheetsLogName}`);
-
-	const slackApp = createSlackApp(mainDoc);
+	console.log(`\nЗапуск автоподачі для: ${sheetsLogName}`);
 
 	let tgClients = [];
-	let tgUserIds = [];
-
 	try {
-		const { clients, ourUserIds } = await initTelegramClients();
+		const { clients } = await initTelegramClients();
 		tgClients = clients;
-		tgUserIds = ourUserIds;
-		await setupTelegram(mainDoc, clients, ourUserIds);
 	} catch (error) {
 		console.error('Помилка ініціалізації Telegram:', error);
+		process.exit(1); // без Telegram автоподача неможлива
 	}
 
-	if (tgClients.length > 0) {
-		try {
-			console.log('Виконуємо першу перевірку автоподачі...');
-			await runMerchantSubmissionCycle(mainDoc, tgClients);
-			console.log('Першу перевірку автоподачі завершено.');
-		} catch (error) {
-			console.error('Помилка першої автоподачі:', error);
-		}
-	}
-
-	if (state.activeTransactions.length > 0) {
-		await runSlackBackfill(mainDoc, slackApp.client);
-	}
+	console.log('Виконуємо першу перевірку автоподачі...');
+	await runSubmission(mainDoc, tgClients);
+	console.log('Першу перевірку автоподачі завершено.');
 
 	setInterval(async () => {
 		cacheCountdown--;
-		backfillCountdown--;
 
 		if (cacheCountdown <= 0) {
-			cacheCountdown = 300;
-			try {
-				await updateCacheShared(mainDoc, targetSheets);
-				if (state.activeTransactions.length > 0 && tgClients.length > 0) {
-					await runMerchantSubmissionCycle(mainDoc, tgClients);
-				}
-			} catch (error) {
-				console.error('Помилка оновлення кешу або автоподачі:', error.message);
-			}
+			cacheCountdown = CACHE_INTERVAL_SEC;
+			await runSubmission(mainDoc, tgClients);
 		}
 
-		if (backfillCountdown <= 0) {
-			backfillCountdown = 600;
-			if (state.activeTransactions.length > 0) {
-				try {
-					await runSlackBackfill(mainDoc, slackApp.client);
-					if (tgClients.length > 0) {
-						await runTelegramBackfill(mainDoc, tgClients, tgUserIds);
-					}
-				} catch (error) {
-					console.error('Помилка періодичного бекфілу:', error);
-				}
-			}
-		}
-
-		const cM = Math.floor(cacheCountdown / 60).toString().padStart(2, '0');
-		const cS = (cacheCountdown % 60).toString().padStart(2, '0');
-		const bM = Math.floor(backfillCountdown / 60).toString().padStart(2, '0');
-		const bS = (backfillCountdown % 60).toString().padStart(2, '0');
-
-		process.stdout.write(`\x1b[2K\rОновлення кешу (і подача): ${cM}:${cS} | Авто-бекфіл: ${bM}:${bS}`);
+		const m = Math.floor(cacheCountdown / 60).toString().padStart(2, '0');
+		const s = (cacheCountdown % 60).toString().padStart(2, '0');
+		process.stdout.write(`\x1b[2K\rНаступна автоподача: ${m}:${s}`);
 	}, 1000);
-
-	await slackApp.start();
 }
 
 main();

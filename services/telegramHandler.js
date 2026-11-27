@@ -639,6 +639,19 @@ async function runTelegramBackfill(doc, clients, ourUserIds, isInitialRun = fals
 	}
 }
 
+// Легка підготовка Telegram лише для автоподачі:
+// оновлює psChatMap з аркуша "ПС-чати" та прогріває кеш діалогів (раз на годину).
+// Не вішає обробники подій і не запускає бекфіл.
+async function prepareTelegramForSubmission(doc, clients) {
+	await syncPsChats(doc);
+
+	const now = Date.now();
+	if (now - lastWarmupTime > 3600000) {
+		await warmupTelegramClients(clients);
+		lastWarmupTime = now;
+	}
+}
+
 async function setupTelegram(mainDoc, telegramClients, ourUserIds) {
 	const { NewMessage, Raw } = require('telegram/events');
 
@@ -654,4 +667,11 @@ async function setupTelegram(mainDoc, telegramClients, ourUserIds) {
 	console.log(`Telegram: підключено ${telegramClients.length} клієнт(и), слухаємо чатів: ${knownChatIds.length}`);
 }
 
-module.exports = { setupTelegram, runTelegramBackfill, psChatMap, pickClientsForChat, getCachedDialogs };
+module.exports = {
+	setupTelegram,
+	runTelegramBackfill,
+	prepareTelegramForSubmission,
+	psChatMap,
+	pickClientsForChat,
+	getCachedDialogs
+};

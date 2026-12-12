@@ -1,7 +1,29 @@
 require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
 const prompts = require('prompts');
 const { TelegramClient } = require('telegram');
 const { StringSession } = require('telegram/sessions');
+
+function writeSessionToEnv(envPath, key, value) {
+	let raw = '';
+	if (fs.existsSync(envPath)) {
+		raw = fs.readFileSync(envPath, 'utf8');
+	}
+
+	const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	const lineRegex = new RegExp(`^${escapedKey}=.*$`, 'm');
+	const newLine = `${key}="${value}"`;
+
+	if (lineRegex.test(raw)) {
+		raw = raw.replace(lineRegex, newLine);
+	} else {
+		const needsNewline = raw.length > 0 && !raw.endsWith('\n');
+		raw = `${raw}${needsNewline ? '\n' : ''}${newLine}\n`;
+	}
+
+	fs.writeFileSync(envPath, raw, 'utf8');
+}
 
 (async () => {
 	const { n } = await prompts({
@@ -26,7 +48,7 @@ const { StringSession } = require('telegram/sessions');
 
 	const ask = async (type, message) => {
 		const r = await prompts({ type, name: 'v', message });
-		if (r.v === undefined) process.exit(0); // Ctrl+C
+		if (r.v === undefined) process.exit(0);
 		return r.v;
 	};
 
@@ -43,8 +65,15 @@ const { StringSession } = require('telegram/sessions');
 		onError: (err) => console.log(err)
 	});
 
-	console.log(`\n--- ВАША СЕСІЯ (SESSION_${n}) ---`);
-	console.log(client.session.save());
+	const sessionString = client.session.save();
+	const sessionKey = `SESSION_${n}`;
+	const envFilePath = path.resolve(process.cwd(), '.env');
+
+	writeSessionToEnv(envFilePath, sessionKey, sessionString);
+
+	console.log(`\n--- ВАША СЕСІЯ (${sessionKey}) ---`);
+	console.log(sessionString);
+	console.log(`Автоматично записано у: ${envFilePath}`);
 	console.log('------------------------------\n');
 
 	await client.disconnect();

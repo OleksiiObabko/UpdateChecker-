@@ -1,12 +1,11 @@
+const debug = require('./debugLog');
 const { getCachedDialogs } = require('./telegramHandler');
+const { fillMerchantChatId } = require('./googleSheets');
 
 const SHEET_TITLE = 'Мерчант-чати';
-const CACHE_TTL_MS = 120000; // аркуш перечитуємо не частіше ніж раз на 2 хвилини
 
-// name -> { id: string, row: GoogleSpreadsheetRow | null }
 const chatsByName = new Map();
 let cachedSheet = null;
-let loadedAt = 0;
 let loadPromise = null;
 
 async function loadMerchantChats(doc) {
@@ -15,8 +14,8 @@ async function loadMerchantChats(doc) {
 		throw new Error(`Аркуш "${SHEET_TITLE}" не знайдено! Створіть його вручну з колонками "Назва чату" та "ID чату".`);
 	}
 
-	await sheet.loadHeaderRow();
-	const rows = await sheet.getRows();
+	await debug.call('Мерчант-чати', 'Завантаження заголовків', () => sheet.loadHeaderRow(), 'Sheets: читання');
+	const rows = await debug.call('Мерчант-чати', 'Читання довідника', () => sheet.getRows(), 'Sheets: читання');
 
 	chatsByName.clear();
 	for (const row of rows) {
@@ -27,11 +26,12 @@ async function loadMerchantChats(doc) {
 	}
 
 	cachedSheet = sheet;
-	loadedAt = Date.now();
+	debug.log('Мерчант-чати', `У кеші назв: ${chatsByName.size}`);
 }
 
 async function ensureLoaded(doc) {
-	if (cachedSheet && Date.now() - loadedAt < CACHE_TTL_MS) return;
+	if (cachedSheet) { debug.log('Мерчант-чати', 'Кеш довідника HIT (до оновлення або перезапуску)'); return; }
+	debug.log('Мерчант-чати', 'Кеш довідника MISS (перше завантаження)');
 
 	if (!loadPromise) {
 		loadPromise = loadMerchantChats(doc).finally(() => {
@@ -49,9 +49,11 @@ async function getMerchantChatId(doc, clients, chatName) {
 
 	const existing = chatsByName.get(targetName);
 	if (existing && existing.id !== '') {
+		debug.log('Мерчант-чати', 'ID знайдено у довіднику');
 		return Number(existing.id);
 	}
 
+	debug.log('Мерчант-чати', 'ID немає у довіднику; пошук у кеші діалогів');
 	const ambiguousByClient = [];
 
 	for (const [index, client] of clients.entries()) {
@@ -60,16 +62,24 @@ async function getMerchantChatId(doc, clients, chatName) {
 
 		if (matches.length === 1) {
 			const foundChatId = matches[0].id.toString();
+			const liveSheet = doc.sheetsByTitle[SHEET_TITLE];
+			if (!liveSheet || liveSheet.sheetId !== cachedSheet.sheetId) {
+				console.error('[Мерчант-чати] Аркуш змінився. Оберіть «Оновити кеші».');
+				return null;
+			}
+			try { liveSheet.headerValues; } catch { await debug.call('Мерчант-чати', 'Заголовки перед записом', () => liveSheet.loadHeaderRow(), 'Sheets: читання'); }
 
 			if (existing && existing.row) {
-				existing.row.set('ID чату', foundChatId);
-				await existing.row.save();
+				if (!await fillMerchantChatId(liveSheet, existing.row.rowNumber, targetName, foundChatId)) {
+					console.error('[Мерчант-чати] Рядок або ID змінився. Оберіть «Оновити кеші».');
+					return null;
+				}
 				existing.id = foundChatId;
 			} else {
-				const newRow = await cachedSheet.addRow({
+				const newRow = await debug.call('Мерчант-чати', 'Додавання нового чату', () => liveSheet.addRow({
 					'Назва чату': targetName,
 					'ID чату': foundChatId
-				});
+				}), 'Sheets: запис');
 				chatsByName.set(targetName, { id: foundChatId, row: newRow });
 			}
 			return Number(foundChatId);
@@ -89,4 +99,11 @@ async function getMerchantChatId(doc, clients, chatName) {
 	return null;
 }
 
-module.exports = { getMerchantChatId };
+async function refreshMerchantChats(doc) {
+	chatsByName.clear();
+	cachedSheet = null;
+	loadPromise = null;
+	return ensureLoaded(doc);
+}
+
+module.exports = { getMerchantChatId, refreshMerchantChats };

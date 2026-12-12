@@ -1,27 +1,56 @@
 const state = require('./state');
+const debug = require('./debugLog');
 const { getMerchantChatId } = require('./merchantChats');
 const { psChatMap, pickClientsForChat } = require('./telegramHandler');
-const { applyStatusFromMatch } = require('./slackUtils');
+const { markTransactionsSubmitted } = require('./googleSheets');
 
-async function findMerchantMessage(clients, chatId, merchantId) {
+// Кеш лише в межах одного циклу, окремо для кожного акаунта й чату.
+// Невдалі запити не кешуються, щоб наступна транзакція могла повторити спробу.
+function getMessagesCached(cycleCache, client, chatId, options) {
+	let clientCache = cycleCache.get(client);
+	if (!clientCache) {
+		clientCache = new Map();
+		cycleCache.set(client, clientCache);
+	}
+	const key = JSON.stringify([chatId.toString(), options]);
+	const kind = options.search !== undefined ? 'пошук за ID' : options.maxId !== undefined ? 'медіаальбом' : 'останні повідомлення';
+	if (clientCache.has(key)) { debug.count('Telegram: кеш HIT'); debug.log('Telegram', `${kind}: кеш HIT`); return clientCache.get(key); }
+	debug.count('Telegram: кеш MISS');
+	debug.log('Telegram', `${kind}: кеш MISS`);
+
+	const promise = debug.call('Telegram', `getMessages: ${kind}, limit=${options.limit}`, () => client.getMessages(chatId, options), 'Telegram: getMessages').then(messages => {
+		debug.log('Telegram', `Отримано повідомлень: ${messages.length}`);
+		return messages;
+	});
+	clientCache.set(key, promise);
+	promise.catch(() => {
+		if (clientCache.get(key) === promise) clientCache.delete(key);
+	});
+	return promise;
+}
+
+async function findMerchantMessage(clients, chatId, merchantId, cycleCache) {
 	const searchTerm = merchantId.toString().trim();
 	const cutoffTs = Math.floor(Date.now() / 1000) - 14 * 24 * 60 * 60;
 	const candidateClients = pickClientsForChat(clients, chatId);
 
+	debug.log('Telegram', `Пошук повідомлення: доступних кандидатів-акаунтів ${candidateClients.length}, вік до 14 днів`);
 	for (const client of candidateClients) {
+		debug.log('Telegram', `Перевірка акаунта ${clients.indexOf(client)+1}`);
 		try {
-			const recent = await client.getMessages(chatId, { limit: 50 });
+			const recent = await getMessagesCached(cycleCache, client, chatId, { limit: 50 });
 			let match = recent.find(m => m.message && m.message.includes(searchTerm) && m.date >= cutoffTs);
 
 			if (!match) {
-				const searchResults = await client.getMessages(chatId, { search: searchTerm, limit: 10 });
+				debug.log('Telegram', 'Збігу серед останніх повідомлень немає; пошук за ID');
+				const searchResults = await getMessagesCached(cycleCache, client, chatId, { search: searchTerm, limit: 10 });
 				match = searchResults.find(m => m.date >= cutoffTs);
 			}
 
 			if (match) {
 				const mediaGroup = [];
 				if (match.groupedId) {
-					const groupResults = await client.getMessages(chatId, {
+					const groupResults = await getMessagesCached(cycleCache, client, chatId, {
 						limit: 20,
 						maxId: match.id + 10,
 						minId: match.id - 10
@@ -34,8 +63,10 @@ async function findMerchantMessage(clients, chatId, merchantId) {
 					mediaGroup.push(match.media);
 				}
 
+				debug.log('Telegram', `Повідомлення знайдено; вкладень ${mediaGroup.length}`);
 				return { message: match, media: mediaGroup, sourceClient: client };
 			}
+			debug.log('Telegram', 'На цьому акаунті збігу немає');
 		} catch (err) {
 			console.error(`[MerchantSubmission] Помилка пошуку повідомлення для ${merchantId} у чаті ${chatId}: ${err.message}`);
 		}
@@ -67,7 +98,7 @@ async function submitToPs(downloadClient, sendClient, psChatId, captionText, med
 			for (let i = 0; i < mediaGroup.length; i++) {
 				try {
 					const media = mediaGroup[i];
-					const buffer = await downloadClient.downloadMedia(media);
+					const buffer = await debug.call('Telegram', `Завантаження вкладення ${i+1}/${mediaGroup.length}`, () => downloadClient.downloadMedia(media), 'Telegram: downloadMedia');
 					if (buffer) {
 						let fileName = `receipt_${Date.now()}_${i}.jpg`;
 
@@ -92,6 +123,7 @@ async function submitToPs(downloadClient, sendClient, psChatId, captionText, med
 
 						buffer.name = fileName;
 						downloadedFiles.push(buffer);
+						debug.log('Telegram', `Вкладення ${i+1}: ${buffer.length ?? '?'} байт`);
 					} else {
 						console.error(`[MerchantSubmission] downloadMedia повернув порожній буфер для медіа #${i} (чат ПС: ${psChatId})`);
 					}
@@ -105,17 +137,18 @@ async function submitToPs(downloadClient, sendClient, psChatId, captionText, med
 				return false;
 			}
 
-			sentResult = await sendClient.sendFile(psChatId, {
+			debug.log('Telegram', `Готово вкладень ${downloadedFiles.length}/${mediaGroup.length}`);
+			sentResult = await debug.call('Telegram', 'sendFile()', () => sendClient.sendFile(psChatId, {
 				file: downloadedFiles,
 				caption: captionText,
 				forceDocument: true
-			});
+			}), 'Telegram: sendFile');
 		} else {
-			sentResult = await sendClient.sendMessage(psChatId, { message: captionText });
+			sentResult = await debug.call('Telegram', 'sendMessage()', () => sendClient.sendMessage(psChatId, { message: captionText }), 'Telegram: sendMessage');
 		}
 
 		const isSuccess = Array.isArray(sentResult) ? sentResult.length > 0 && sentResult[0].id : sentResult && sentResult.id;
-		if (!isSuccess) throw new Error("Telegram API return ID error.");
+		if (!isSuccess) throw new Error('Telegram API return ID error.');
 
 		return true;
 	} catch (error) {
@@ -124,27 +157,35 @@ async function submitToPs(downloadClient, sendClient, psChatId, captionText, med
 	}
 }
 
-async function runMerchantSubmissionCycle(mainDoc, clients) {
+async function runMerchantSubmissionCycle(mainDoc, clients, preferredSenderClient = null) {
 	const candidates = state.activeTransactions.filter(tx =>
 		(tx.status || '').toString().trim().toLowerCase() === 'send to ps' &&
 		(tx.chatName || '').trim() !== '' &&
-		((tx.merchantId && tx.merchantId.toString().trim() !== '') || (tx.transactionId && tx.transactionId.toString().trim() !== ''))
+		((tx.merchantId && tx.merchantId.toString().trim() !== '') || (tx.ufId && tx.ufId.toString().trim() !== ''))
 	);
 
+	debug.log('Автоподача', `Кандидатів з чатом та ID: ${candidates.length}/${state.activeTransactions.length}`);
 	if (candidates.length === 0) return;
 
 	const processedSearchTerms = new Set();
+	const cycleCache = new Map();
 
-	for (const baseTx of candidates) {
-		const searchTerm = (baseTx.merchantId && baseTx.merchantId.toString().trim() !== '') ? baseTx.merchantId.toString().trim() : baseTx.ufId.toString().trim();
-		if (processedSearchTerms.has(searchTerm)) continue;
+	let sentGroups = 0, sentRows = 0, statusOk = 0, statusFailed = 0, skipped = 0, failed = 0;
+	try {
+	for (const [index, baseTx] of candidates.entries()) {
+		debug.log('Автоподача', `Кандидат ${index+1}/${candidates.length}; аркуш «${baseTx.sheetName}»`);
+		const searchTerm = (baseTx.merchantId && baseTx.merchantId.toString().trim() !== '')
+			? baseTx.merchantId.toString().trim()
+			: baseTx.ufId.toString().trim();
+
+		if (processedSearchTerms.has(searchTerm)) { skipped++; debug.log('Автоподача', 'ID вже включено до групи — пропуск'); continue; }
 
 		try {
 			const merchantChatId = await getMerchantChatId(mainDoc, clients, baseTx.chatName);
-			if (!merchantChatId) continue;
+			if (!merchantChatId) { skipped++; debug.log('Автоподача', 'Мерчант-чат не знайдено — пропуск'); continue; }
 
-			const foundData = await findMerchantMessage(clients, merchantChatId, searchTerm);
-			if (!foundData) continue;
+			const foundData = await findMerchantMessage(clients, merchantChatId, searchTerm, cycleCache);
+			if (!foundData) { skipped++; debug.log('Автоподача', 'Повідомлення не знайдено — пропуск'); continue; }
 
 			const group = groupRelatedRows(foundData.message.message || '', baseTx);
 			const validGroup = [];
@@ -153,22 +194,24 @@ async function runMerchantSubmissionCycle(mainDoc, clients) {
 			for (const tx of group) {
 				if (tx.transactionId && tx.transactionId.toString().trim() !== '') {
 					validGroup.push(tx);
-					const txSearchTerm = (tx.merchantId && tx.merchantId.toString().trim() !== '') ? tx.merchantId.toString().trim() : tx.ufId.toString().trim();
+					const txSearchTerm = (tx.merchantId && tx.merchantId.toString().trim() !== '')
+						? tx.merchantId.toString().trim()
+						: tx.ufId.toString().trim();
 					processedSearchTerms.add(txSearchTerm);
 				}
 			}
 
-			if (validGroup.length === 0) continue;
+			debug.log('Автоподача', `У групі транзакцій: ${validGroup.length}`);
+			if (validGroup.length === 0) { skipped++; debug.log('Автоподача', 'Група порожня — пропуск'); continue; }
 
 			const psName = (baseTx.psName || '').toString().trim().toLowerCase();
 			const psChatIds = psChatMap.get(psName);
-			if (!psChatIds || psChatIds.length === 0) continue;
+			if (!psChatIds || psChatIds.length === 0) { skipped++; debug.log('Автоподача', 'ПС-чат відсутній у довіднику — пропуск'); continue; }
 
 			const targetPsChatId = psChatIds[0];
-			const submissionClient = pickClientsForChat(clients, targetPsChatId)[0];
+			const submissionClient = preferredSenderClient || pickClientsForChat(clients, targetPsChatId)[0];
 			const downloadClient = foundData.sourceClient;
 
-			// Звичайна відправка для всіх ПС (без ботів/тікетів)
 			for (const tx of validGroup) {
 				let idText = tx.transactionId.toString().trim();
 				if (tx.requestType && tx.requestType.toLowerCase() === 'арн-код') idText += '\nUTR';
@@ -176,21 +219,30 @@ async function runMerchantSubmissionCycle(mainDoc, clients) {
 			}
 
 			const captionText = psIds.join('\n');
+			debug.log('Автоподача', `Відправка групи: ${validGroup.length} транзакцій; акаунт ${clients.indexOf(submissionClient)+1}; варіантів ПС-чату ${psChatIds.length}`);
 			const success = await submitToPs(downloadClient, submissionClient, targetPsChatId, captionText, foundData.media);
 
 			if (success) {
-				for (const tx of validGroup) {
-					await applyStatusFromMatch(mainDoc, 'Автоподача ПС', tx, 'in progress');
-				}
-			}
-
+				sentGroups++; sentRows += validGroup.length;
+				debug.log('Автоподача', 'Telegram підтвердив відправку; оновлення статусів');
+				const updated = await markTransactionsSubmitted(mainDoc, validGroup, 'in progress');
+				statusOk += updated.size;
+				statusFailed += validGroup.length - updated.size;
+				if (updated.size !== validGroup.length) console.error(`[Автоподача] Відправлено в Telegram, але ${validGroup.length - updated.size} статусів не підтверджено. Ризик повторної відправки!`);
+			} else { failed++; debug.log('Автоподача', 'Відправку не підтверджено; статуси не змінюються'); }
 		} catch (error) {
+			failed++;
 			if (error.message && error.message.includes('Мерчант-чати')) {
 				console.error(`[MerchantSubmission] Відсутній аркуш: ${error.message}`);
 				return;
 			}
 			console.error(`[MerchantSubmission] Неочікувана помилка обробки транзакції ${baseTx.transactionId}: ${error.message}`);
 		}
+	}
+	} finally {
+		debug.log('Автоподача', `Підсумок: груп відправлено ${sentGroups}; транзакцій у відправлених групах ${sentRows}; статусів оновлено ${statusOk}; не оновлено ${statusFailed}; пропущено кандидатів ${skipped}; помилок обробки/відправки ${failed}`);
+		cycleCache.clear();
+		debug.log('Telegram', 'Кеш повідомлень циклу очищено');
 	}
 }
 

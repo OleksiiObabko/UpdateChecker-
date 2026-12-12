@@ -1,11 +1,11 @@
 const state = require('./state');
-const { fetchActiveTransactions } = require('./googleSheets');
+const { fetchSubmissionTransactions } = require('./googleSheets');
 
 async function updateCacheShared(doc, sheets) {
 	if (state.fetchPromise) {
 		return state.fetchPromise;
 	}
-	state.fetchPromise = fetchActiveTransactions(doc, sheets)
+	state.fetchPromise = fetchSubmissionTransactions(doc, sheets)
 		.then(txs => {
 			state.activeTransactions = txs;
 			return txs;
